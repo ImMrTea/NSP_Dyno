@@ -538,6 +538,12 @@ body {
   border-color: #b388ff;
 }
 
+.channel-btn[data-telem="vvt"].active {
+  background: rgba(255, 61, 113, 0.2);
+  color: #ff3d71;
+  border-color: #ff3d71;
+}
+
 /* Main Display Area (Full Viewport Fit) */
 .main-stage {
   flex: 1;

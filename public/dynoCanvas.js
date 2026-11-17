@@ -22,6 +22,7 @@ class DynoCanvas {
       boost: true,
       lambda: true,
       ignition: true,
+      vvt: false,
       tps: false
     };
 
@@ -507,6 +508,23 @@ class DynoCanvas {
         ctx.stroke();
       }
 
+      // Cam Angle (VVT)
+      if (this.telemChannels.vvt) {
+        ctx.beginPath();
+        ctx.lineWidth = 1.5;
+        ctx.strokeStyle = isRunB ? 'rgba(255, 61, 113, 0.6)' : '#ff3d71';
+        ctx.setLineDash(lineDash);
+        let started = false;
+        pts.forEach(pt => {
+          if (pt.vvt === null || pt.vvt === undefined) return;
+          const y = p.top + plotH - (pt.vvt / 45) * plotH;
+          const x = rpmToX(pt.rpm);
+          if (!started) { ctx.moveTo(x, y); started = true; }
+          else { ctx.lineTo(x, y); }
+        });
+        ctx.stroke();
+      }
+
       // Throttle %
       if (this.telemChannels.tps) {
         ctx.beginPath();
@@ -560,6 +578,9 @@ class DynoCanvas {
         if (this.telemChannels.ignition && ptA.ignition !== null) {
           telemCallouts.push({ y: p.top + plotH - (ptA.ignition / 40) * plotH, text: `${pA}${ptA.ignition}°`, color: '#b388ff' });
         }
+        if (this.telemChannels.vvt && ptA.vvt !== null && ptA.vvt !== undefined) {
+          telemCallouts.push({ y: p.top + plotH - (ptA.vvt / 45) * plotH, text: `${pA}${ptA.vvt}° Cam`, color: '#ff3d71' });
+        }
         if (this.telemChannels.tps && ptA.tps !== null) {
           telemCallouts.push({ y: p.top + plotH - (ptA.tps / 100) * plotH, text: `${pA}${ptA.tps}%`, color: '#00e5ff' });
         }
@@ -579,6 +600,9 @@ class DynoCanvas {
         }
         if (this.telemChannels.ignition && ptB.ignition !== null) {
           telemCallouts.push({ y: p.top + plotH - (ptB.ignition / 40) * plotH, text: `${pB}${ptB.ignition}°`, color: 'rgba(179, 136, 255, 0.85)' });
+        }
+        if (this.telemChannels.vvt && ptB.vvt !== null && ptB.vvt !== undefined) {
+          telemCallouts.push({ y: p.top + plotH - (ptB.vvt / 45) * plotH, text: `${pB}${ptB.vvt}° Cam`, color: 'rgba(255, 61, 113, 0.85)' });
         }
         if (this.telemChannels.tps && ptB.tps !== null) {
           telemCallouts.push({ y: p.top + plotH - (ptB.tps / 100) * plotH, text: `${pB}${ptB.tps}%`, color: 'rgba(0, 229, 255, 0.85)' });

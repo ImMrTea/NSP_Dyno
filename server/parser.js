@@ -229,16 +229,21 @@ function parseHaltechRaw(lines) {
 
     for (let c = 0; c < channels.length; c++) {
       const ch = channels[c];
-      let val = parseFloat(parts[c + 1]);
+      const rawStr = parts[c + 1]?.trim();
+      if (!rawStr) continue;
+      let val = parseFloat(rawStr);
       if (isNaN(val)) continue;
 
-      if (/throttle|tps/i.test(ch) && val > 100) val /= 10;
-      if (/wideband|target lambda|lambda/i.test(ch) && val > 10) val /= 1000;
-      if (/manifold pressure|map/i.test(ch) && val > 500) val /= 10; // kPa
-      if (/ignition angle/i.test(ch) && Math.abs(val) > 100) val /= 10;
-      if (/cam control/i.test(ch) && Math.abs(val) > 100) val /= 10;
-      if (/vehicle speed/i.test(ch) && val > 500) val /= 10;
-      if (/intake air temperature|iat/i.test(ch) && val > 1000) val /= 10;
+      const isRawInt = !rawStr.includes('.');
+      if (isRawInt) {
+        if (/throttle|tps/i.test(ch)) val /= 10;
+        else if (/wideband|target lambda|lambda/i.test(ch)) val /= 1000;
+        else if (/manifold pressure|\bmap\b|oil pressure/i.test(ch) && !/sampling|duration|derivative/i.test(ch)) val /= 10; // kPa
+        else if (/ignition angle/i.test(ch)) val /= 10;
+        else if (/cam control/i.test(ch) && /angle/i.test(ch)) val /= 10;
+        else if (/vehicle speed/i.test(ch)) val /= 10;
+        else if (/intake air temperature|\biat\b/i.test(ch)) val /= 10;
+      }
 
       rowObj[ch] = val;
     }
@@ -294,34 +299,84 @@ function parseStandardRows(dataLines, channels) {
 }
 
 function identifyChannels(channels, units = []) {
-  const find = (regex) => channels.find(c => regex.test(c.toLowerCase()));
-  const findIdx = (regex) => channels.findIndex(c => regex.test(c.toLowerCase()));
+  const findPrioritized = (...regexes) => {
+    for (const regex of regexes) {
+      const match = channels.find(c => regex.test(c.toLowerCase()));
+      if (match) return match;
+    }
+    return undefined;
+  };
+  const findIdxPrioritized = (...regexes) => {
+    for (const regex of regexes) {
+      const idx = channels.findIndex(c => regex.test(c.toLowerCase()));
+      if (idx >= 0) return idx;
+    }
+    return -1;
+  };
 
-  const mapIdx = findIdx(/^(manifold pressure|map|manifold absolute pressure)/i);
+  const mapIdx = findIdxPrioritized(
+    /^(?:manifold pressure|map|manifold absolute pressure)(?:\s*\([^)]+\))?$/i,
+    /^measured manifold pressure(?:\s*\([^)]+\))?$/i,
+    /^(?:manifold pressure|map|manifold absolute pressure)(?!.*(?:sampling|duration|derivative|filter|target|error|voltage|raw))/i
+  );
   let mapUnit = mapIdx >= 0 && units[mapIdx] ? units[mapIdx] : '';
 
-  const speedIdx = findIdx(/^(vehicle speed|speed)/i);
+  const speedIdx = findIdxPrioritized(
+    /^(?:vehicle speed|speed)(?:\s*\([^)]+\))?$/i,
+    /^(?:vehicle speed|speed)(?!.*(?:front|rear|left|right|derivative|slip|limit|target|error|sensor|raw|frequency))/i
+  );
   let speedUnit = speedIdx >= 0 && units[speedIdx] ? units[speedIdx] : '';
 
   return {
-    time: find(/^time/i) || channels[0],
-    rpm: find(/^(rpm|engine speed)/i),
-    tps: find(/^(?:throttle position|tps|throttle opening)(?!.*(?:filter|derivative|target|error|voltage|raw))(?:\s*(?:%|\(%\)))?$/i) ||
-         find(/^(?:throttle position|tps|throttle opening)(?!.*(?:filter|derivative))/i) ||
-         find(/^(?:tps|throttle position|throttle opening)/i),
-    map: channels[mapIdx],
+    time: findPrioritized(/^time(?:\s*\([^)]+\))?$/i, /^time/i) || channels[0],
+    rpm: findPrioritized(
+      /^(?:rpm|engine speed)(?:\s*\([^)]+\))?$/i,
+      /^(?:rpm|engine speed)(?!.*(?:derivative|filter|target|error|limit|drop|rate))/i
+    ),
+    tps: findPrioritized(
+      /^(?:throttle position|tps|throttle opening)(?!.*(?:filter|derivative|target|error|voltage|raw))(?:\s*(?:%|\(%\)))?$/i,
+      /^(?:throttle position|tps|throttle opening)(?!.*(?:filter|derivative))/i,
+      /^(?:tps|throttle position|throttle opening)/i
+    ),
+    map: mapIdx >= 0 ? channels[mapIdx] : undefined,
     mapUnit: mapUnit,
-    boost: find(/^(boost pressure|manifold relative pressure|relative pressure|boost(?!.*(?:duty|solenoid|target|temp|air)))/i),
-    lambda: find(/^(wideband|wideband o2|lambda|afr|a\/f sensor)/i),
-    targetLambda: find(/^(target lambda|final fueling base|target afr)/i),
-    ignition: find(/^(ignition angle|ignition total timing|base ignition)/i),
-    knock: find(/^(knock|feedback knock|fine learning knock)/i),
-    gear: find(/^gear/i),
-    speed: channels[speedIdx],
+    boost: findPrioritized(
+      /^(?:boost pressure|manifold relative pressure|relative pressure|boost)(?:\s*\([^)]+\))?$/i,
+      /^(?:boost pressure|manifold relative pressure|relative pressure)(?!.*(?:control|duty|solenoid|target|temp|air|error|trim|output|limit|cut|stage|state|status|derivative|filter|offset|adder|correction|dc|voltage|raw|ratio|fuel|estimate))/i
+    ),
+    lambda: findPrioritized(
+      /^(?:wideband o2 1|wideband o2|wideband 1|wideband|lambda 1|lambda|afr|a\/f sensor)(?:\s*\([^)]+\))?$/i,
+      /^(?:wideband|wideband o2|lambda|afr|a\/f sensor)(?!.*(?:derivative|maximum|minimum|run state|state|status|target|error|trim|heater|impedance|voltage|diag))/i
+    ),
+    targetLambda: findPrioritized(
+      /^(?:target lambda|final fueling base|target afr)(?:\s*\([^)]+\))?$/i,
+      /^(?:target lambda|final fueling base|target afr)(?!.*(?:table|adder|trim|correction|offset|error))/i
+    ),
+    ignition: findPrioritized(
+      /^(?:ignition angle|ignition total timing|base ignition)(?:\s*\([^)]+\))?$/i,
+      /^(?:ignition angle|ignition total timing|base ignition)(?!.*(?:bank|trim|correction|adder|split|leading|trailing|derivative|filter))/i
+    ),
+    knock: findPrioritized(
+      /^(?:knock control bank 1 ignition correction|knock retard|feedback knock|fine learning knock|knock sensor 1 knock count|knock count|knock)(?!.*(?:threshold|frequency|gain|window|state|status|diag))/i
+    ),
+    gear: findPrioritized(
+      /^gear(?:\s*\([^)]+\))?$/i,
+      /^gear(?!.*(?:ratio|upshift|downshift|state|position|slip|voltage|raw|selector|lever))/i
+    ),
+    speed: speedIdx >= 0 ? channels[speedIdx] : undefined,
     speedUnit: speedUnit,
-    vvt: find(/^(cam control|vvt|intake vvt)/i),
-    oilPressure: find(/^oil pressure/i),
-    iat: find(/^(intake air temperature|iat)/i)
+    vvt: findPrioritized(
+      /^(?:cam control intake 1 angle|intake vvt|vvt)(?:\s*\([^)]+\))?$/i,
+      /^(?:cam control|vvt|intake vvt)(?!.*(?:target|scalar|duty|solenoid|error|offset|home|diag|state|status))/i
+    ),
+    oilPressure: findPrioritized(
+      /^oil pressure(?:\s*\([^)]+\))?$/i,
+      /^oil pressure(?!.*(?:minimum|maximum|derivative|filter|target|error|switch|light|warn|voltage|raw))/i
+    ),
+    iat: findPrioritized(
+      /^(?:intake air temperature|iat)(?:\s*\([^)]+\))?$/i,
+      /^(?:intake air temperature|iat)(?!.*(?:derivative|filter|trim|correction|adder|voltage|raw))/i
+    )
   };
 }
 
