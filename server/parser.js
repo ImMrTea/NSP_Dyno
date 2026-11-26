@@ -25,22 +25,31 @@ function parseLog(fileContent, filename = '') {
     channels = parsed.channels;
     rawRows = parsed.rows;
   } else {
-    const line0 = lines[0].split(',').map(s => s.trim().replace(/^"|"$/g, ''));
-    const line1 = lines[1].split(',').map(s => s.trim().replace(/^"|"$/g, ''));
+    let headerStart = 0;
+    while (headerStart < lines.length && lines[headerStart].startsWith('#')) {
+      headerStart++;
+    }
+    const csvLines = lines.slice(headerStart);
+    if (csvLines.length < 2) {
+      return { error: 'File contains insufficient data' };
+    }
+
+    const line0 = csvLines[0].split(',').map(s => s.trim().replace(/^"|"$/g, ''));
+    const line1 = csvLines[1].split(',').map(s => s.trim().replace(/^"|"$/g, ''));
 
     const hasUnitsRow = line1.some(val => 
-      /^(s\.|rpm|%|kpa|psi|v|deg|c|f|afr|:1)$/i.test(val) || val.includes('°')
+      /^(s\.|rpm|%|kpa|psi|v|volts|deg|c|f|afr|:1)$/i.test(val) || val.includes('°')
     );
 
     if (hasUnitsRow) {
       format = 'haltech_flat_csv';
       channels = line0;
       units = line1;
-      rawRows = parseStandardRows(lines.slice(2), channels);
+      rawRows = parseStandardRows(csvLines.slice(2), channels);
     } else {
       format = 'generic_csv';
       channels = line0;
-      rawRows = parseStandardRows(lines.slice(1), channels);
+      rawRows = parseStandardRows(csvLines.slice(1), channels);
     }
   }
 
@@ -49,6 +58,37 @@ function parseLog(fileContent, filename = '') {
   }
 
   const mapping = identifyChannels(channels, units);
+
+  // Pre-scan pressure channels across the whole log to detect units and invalid double-subtracted boost columns
+  let minMap = Infinity;
+  let maxMap = -Infinity;
+  let minBoost = Infinity;
+  let maxBoost = -Infinity;
+  for (let i = 0; i < rawRows.length; i++) {
+    const r = rawRows[i];
+    if (mapping.map !== undefined) {
+      const mv = r[mapping.map];
+      if (mv !== undefined && !isNaN(mv)) {
+        if (mv < minMap) minMap = mv;
+        if (mv > maxMap) maxMap = mv;
+      }
+    }
+    if (mapping.boost !== undefined) {
+      const bv = r[mapping.boost];
+      if (bv !== undefined && !isNaN(bv)) {
+        if (bv < minBoost) minBoost = bv;
+        if (bv > maxBoost) maxBoost = bv;
+      }
+    }
+  }
+
+  const hasMapData = minMap !== Infinity;
+  const hasBoostData = minBoost !== Infinity;
+  // Gauge boost in PSI cannot physically drop below -14.7 psi; values below -14.8 indicate double-subtracted atmospheric offset
+  const useBoostChannel = hasBoostData && !(hasMapData && minBoost < -14.8);
+  const mapUnit = mapping.mapUnit ? mapping.mapUnit.toLowerCase() : '';
+  const mapIsKpa = hasMapData && (mapUnit === 'kpa' || (mapUnit !== 'psi' && maxMap > 60));
+  const mapIsGaugeKpa = hasMapData && format !== 'haltech_nsp_raw' && (minMap < 0 || (format === 'haltech_flat_csv' && minMap < 20));
 
   let maxTpsSeen = 0;
   const normalizedRows = [];
@@ -82,19 +122,23 @@ function parseLog(fileContent, filename = '') {
     let mapPsi = null;
     let boostPsi = null;
 
-    if (boost !== undefined && !isNaN(boost)) {
+    if (useBoostChannel && boost !== undefined && !isNaN(boost)) {
       boostPsi = boost;
       mapPsi = boostPsi + 14.7;
     } else if (map !== undefined && !isNaN(map)) {
-      const mapUnit = mapping.mapUnit ? mapping.mapUnit.toLowerCase() : '';
       if (mapUnit === 'psi') {
         // Haltech exports gauge MAP in psi (0 psi = atmospheric, 21 psi = 21 psi boost)
         boostPsi = map;
         mapPsi = boostPsi + 14.7;
-      } else if (mapUnit === 'kpa' || map > 80) {
-        mapPsi = map * KPA_TO_PSI;
-        boostPsi = (map - 101.325) * KPA_TO_PSI;
-      } else if (map <= 45 && map >= -15) {
+      } else if (mapIsKpa) {
+        if (mapIsGaugeKpa) {
+          boostPsi = map * KPA_TO_PSI;
+          mapPsi = boostPsi + 14.7;
+        } else {
+          mapPsi = map * KPA_TO_PSI;
+          boostPsi = (map - 101.325) * KPA_TO_PSI;
+        }
+      } else if (hasMapData && (minMap < 0 || maxMap <= 45)) {
         boostPsi = map;
         mapPsi = boostPsi + 14.7;
       } else {
@@ -341,6 +385,7 @@ function identifyChannels(channels, units = []) {
     map: mapIdx >= 0 ? channels[mapIdx] : undefined,
     mapUnit: mapUnit,
     boost: findPrioritized(
+      /^boost[_\s]*gauge(?:\s*\([^)]+\))?$/i,
       /^(?:boost pressure|manifold relative pressure|relative pressure|boost)(?:\s*\([^)]+\))?$/i,
       /^(?:boost pressure|manifold relative pressure|relative pressure)(?!.*(?:control|duty|solenoid|target|temp|air|error|trim|output|limit|cut|stage|state|status|derivative|filter|offset|adder|correction|dc|voltage|raw|ratio|fuel|estimate))/i
     ),

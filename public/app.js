@@ -677,6 +677,15 @@ document.addEventListener('DOMContentLoaded', () => {
       remB.textContent = '🗑️ Remove selected run from list...';
       runBSelect.appendChild(remB);
     }
+
+    if (runA && runA.log) {
+      const idxA = loadedLogs.indexOf(runA.log);
+      if (idxA >= 0) runASelect.value = `${idxA}:${runA.pullIndex}`;
+    }
+    if (runB && runB.log) {
+      const idxB = loadedLogs.indexOf(runB.log);
+      if (idxB >= 0) runBSelect.value = `${idxB}:${runB.pullIndex}`;
+    }
   }
 
   function ingestParsedLog(parsed, autoSelect = true) {
