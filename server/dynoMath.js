@@ -1,6 +1,6 @@
 /**
  * dynoMath.js - High Precision Vehicle Dynamics & Virtual Dyno Engine
- * Grounded in VirtualDyno physics formulas with SAE / Dynojet / Mustang factors.
+ * Grounded in Virtual Dyno physics formulas with sample-rate-adaptive LOESS smoothing.
  */
 
 const DYNO_FACTORS = {
@@ -10,11 +10,8 @@ const DYNO_FACTORS = {
   custom: 1.00
 };
 
-// Standard constants
-const RHO_AIR = 1.225; // kg/m^3 (sea level 15 deg C)
-const GRAVITY = 9.80665; // m/s^2
-const C_RR = 0.015; // Rolling resistance coefficient
-const ROTATIONAL_INERTIA_FACTOR = 1.07; // ~7% for AWD drivetrain + wheel inertia in 3rd/4th
+// Standard constants aligned with Virtual Dyno 1.9.3 standard atmosphere (77 deg F / 25 deg C, 29.835 inHg)
+const RHO_AIR = 1.180; // kg/m^3
 const SQFT_TO_SQM = 0.092903;
 const LBS_TO_KG = 0.45359237;
 const INCH_TO_METER = 0.0254;
@@ -29,8 +26,8 @@ function calculateDyno(pullData, carProfile) {
     return { error: 'Insufficient pull data' };
   }
 
-  const weightLbs = (carProfile.weightLbs || 3351) + 
-                    (carProfile.occupantWeightLbs || 0) + 
+  const weightLbs = (carProfile.weightLbs || 3351) +
+                    (carProfile.occupantWeightLbs || 0) +
                     (carProfile.extraWeightLbs || 0);
   const massKg = weightLbs * LBS_TO_KG;
 
@@ -48,147 +45,232 @@ function calculateDyno(pullData, carProfile) {
   const dynoFactor = DYNO_FACTORS[dynoType] || parseFloat(carProfile.customDynoFactor) || 1.00;
 
   const smoothingLevel = Math.max(0, Math.min(10, parseInt(carProfile.smoothing ?? 4, 10)));
+  const rpmToV = (rpm) => (rpm / 60) / totalRatio * tireCircMeters;
 
-  // Calculate speed v (m/s) for each raw data row from engine RPM
-  const rawPoints = pullData.map(pt => {
+  // 1. Normalize raw rows & collapse exact duplicate timestamps (dt === 0)
+  const dedupT = [];
+  for (const pt of pullData) {
+    if (pt.t === undefined || isNaN(pt.t) || pt.rpm === undefined || isNaN(pt.rpm)) continue;
     const rpm = Math.max(1, pt.rpm);
-    const v = (rpm / 60) / totalRatio * tireCircMeters; // m/s
-    return {
-      t: pt.t,
-      rpm: rpm,
-      v: v,
-      tps: pt.tps,
-      mapPsi: pt.mapPsi !== undefined ? pt.mapPsi : (pt.mapKpa ? pt.mapKpa * KPA_TO_PSI : null),
-      boostPsi: pt.boostPsi !== undefined ? pt.boostPsi : null,
-      lambda: pt.lambda,
-      targetLambda: pt.targetLambda,
-      ignition: pt.ignition,
-      knock: pt.knock,
-      vvt: pt.vvt,
-      oilPressurePsi: pt.oilPressurePsi,
-      iatF: pt.iatF
-    };
-  });
-
-  // Calculate boost pressure if MAP is present and boostPsi not explicitly set
-  // Atmospheric pressure ~ 14.7 psi
-  rawPoints.forEach(p => {
-    if (p.boostPsi === null && p.mapPsi !== null) {
-      p.boostPsi = Math.round((p.mapPsi - 14.7) * 10) / 10;
+    const mapPsi = pt.mapPsi !== undefined && pt.mapPsi !== null
+      ? pt.mapPsi
+      : (pt.mapKpa ? pt.mapKpa * KPA_TO_PSI : null);
+    let boostPsi = pt.boostPsi !== undefined && pt.boostPsi !== null ? pt.boostPsi : null;
+    if (boostPsi === null && mapPsi !== null) {
+      boostPsi = Math.round((mapPsi - 14.7) * 10) / 10;
     }
-  });
 
-  // 1. Time-window based smoothing (Physical time in seconds, independent of logger sample rate)
-  // Smoothing 0: 0.16s, Smoothing 2: 0.30s, Smoothing 4: 0.44s, Smoothing 6: 0.58s, Smoothing 10: 0.86s
-  const windowTimeSec = 0.16 + (smoothingLevel * 0.07);
-  const halfWindow = windowTimeSec / 2;
-  const sigma = halfWindow / 2;
-
-  // 2. Identify sustained acceleration pull range (trim initial throttle tip-in surge/bogging and end lift)
-  const dtSamples = [];
-  for (let i = 1; i < Math.min(60, rawPoints.length); i++) {
-    const dt = rawPoints[i].t - rawPoints[i - 1].t;
-    if (dt > 0.0001) dtSamples.push(dt);
+    const prev = dedupT[dedupT.length - 1];
+    if (prev && Math.abs(pt.t - prev.t) < 1e-5) {
+      prev._n++;
+      prev.rpm += (rpm - prev.rpm) / prev._n;
+      if (boostPsi !== null) {
+        prev.boostPsi = prev.boostPsi !== null ? prev.boostPsi + (boostPsi - prev.boostPsi) / prev._n : boostPsi;
+      }
+      if (pt.lambda !== null && pt.lambda !== undefined) prev.lambda = pt.lambda;
+      if (pt.targetLambda !== null && pt.targetLambda !== undefined) prev.targetLambda = pt.targetLambda;
+      if (pt.ignition !== null && pt.ignition !== undefined) prev.ignition = pt.ignition;
+      if (pt.vvt !== null && pt.vvt !== undefined) prev.vvt = pt.vvt;
+      if (pt.tps !== null && pt.tps !== undefined) prev.tps = pt.tps;
+      if (pt.oilPressurePsi !== null && pt.oilPressurePsi !== undefined) prev.oilPressurePsi = pt.oilPressurePsi;
+      if (pt.iatF !== null && pt.iatF !== undefined) prev.iatF = pt.iatF;
+      if (pt.knock !== null && pt.knock !== undefined) prev.knock = Math.max(prev.knock || 0, pt.knock);
+    } else {
+      dedupT.push({
+        t: pt.t,
+        rpm,
+        tps: pt.tps,
+        mapPsi,
+        boostPsi,
+        lambda: pt.lambda ?? null,
+        targetLambda: pt.targetLambda ?? null,
+        ignition: pt.ignition ?? null,
+        knock: pt.knock ?? 0,
+        vvt: pt.vvt ?? null,
+        oilPressurePsi: pt.oilPressurePsi ?? null,
+        iatF: pt.iatF ?? null,
+        _n: 1
+      });
+    }
   }
-  const avgDt = dtSamples.length > 0 ? (dtSamples.reduce((a, b) => a + b, 0) / dtSamples.length) : 0.01;
-  const checkSpan = Math.max(4, Math.round(0.18 / avgDt));
 
-  // Find the stabilization minimum during initial tip-in (first ~1.2s of pull)
+  if (dedupT.length < 5) {
+    return { error: 'Insufficient pull data' };
+  }
+
+  // 2. Collapse stair-stepped duplicate RPM samples from async loggers (e.g. PCLog polling faster than RPM update rate)
+  const stepCleaned = [];
+  for (let i = 0; i < dedupT.length; i++) {
+    const cur = dedupT[i];
+    const prev = stepCleaned[stepCleaned.length - 1];
+    if (prev && Math.abs(cur.rpm - prev.rpm) < 1e-3 && (cur.t - prev.t) < 0.08) {
+      continue;
+    }
+    stepCleaned.push(cur);
+  }
+  const basePts = stepCleaned.length >= 8 ? stepCleaned : dedupT;
+
+  // 3. Identify sustained acceleration pull range:
+  //    a) Trim initial throttle tip-in flutter (first 1.2s)
+  const tStart0 = basePts[0].t;
   let minRpmIdx = 0;
-  let minRpm = 999999;
-  for (let i = 0; i < Math.min(Math.round(1.2 / avgDt), rawPoints.length); i++) {
-    if (rawPoints[i].rpm < minRpm) {
-      minRpm = rawPoints[i].rpm;
+  for (let i = 0; i < basePts.length && (basePts[i].t - tStart0) <= 1.2; i++) {
+    if (basePts[i].rpm < basePts[minRpmIdx].rpm) {
       minRpmIdx = i;
     }
   }
-
-  // Ensure startIdx skips initial throttle-hit flutter before the monotonic climb
   let startIdx = minRpmIdx;
-  for (let i = minRpmIdx; i < Math.min(Math.round(1.5 / avgDt), rawPoints.length); i++) {
-    if (rawPoints[i].rpm <= minRpm + 80) {
+  const minRpmVal = basePts[minRpmIdx].rpm;
+  for (let i = minRpmIdx; i < basePts.length && (basePts[i].t - basePts[minRpmIdx].t) <= 0.4; i++) {
+    if (basePts[i].rpm <= minRpmVal + 35) {
       startIdx = i;
     }
   }
 
-  let endIdx = rawPoints.length - 1;
-  for (let i = rawPoints.length - 1; i > startIdx + checkSpan; i--) {
-    const dRpm = rawPoints[i].rpm - rawPoints[i - checkSpan].rpm;
-    if (dRpm > 30) {
-      endIdx = i;
-      break;
+  //    b) Trim post-peak rev-cut / throttle-close deceleration using 3-point median RPM
+  const medRpm = (idx) => {
+    const a = basePts[Math.max(startIdx, idx - 1)].rpm;
+    const b = basePts[idx].rpm;
+    const c = basePts[Math.min(basePts.length - 1, idx + 1)].rpm;
+    return a + b + c - Math.min(a, b, c) - Math.max(a, b, c);
+  };
+  let maxRpmIdx = startIdx;
+  let maxMedRpm = -Infinity;
+  for (let i = startIdx; i < basePts.length; i++) {
+    const mr = medRpm(i);
+    if (mr >= maxMedRpm) {
+      maxMedRpm = mr;
+      maxRpmIdx = i;
     }
   }
 
-  const cleanPoints = rawPoints.slice(startIdx, endIdx + 1);
+  //    c) Trim clutch-in / flat-foot shift free-rev spikes in the final 25% of the pull
+  const midSlopes = [];
+  for (let i = startIdx + 2; i <= maxRpmIdx; i++) {
+    let j = i - 1;
+    while (j > startIdx && (basePts[i].t - basePts[j].t) < 0.15) j--;
+    const dt = basePts[i].t - basePts[j].t;
+    if (dt >= 0.08) {
+      const slope = (basePts[i].rpm - basePts[j].rpm) / dt;
+      if (slope > 100) midSlopes.push(slope);
+    }
+  }
+  let endIdx = maxRpmIdx;
+  if (midSlopes.length >= 6) {
+    const core = midSlopes
+      .slice(Math.floor(midSlopes.length * 0.15), Math.ceil(midSlopes.length * 0.80))
+      .sort((a, b) => a - b);
+    const p75 = core[Math.floor(core.length * 0.75)] || 1500;
+    const spikeRate = Math.max(3800, p75 * 2.4);
+    const tailStart = startIdx + Math.floor((maxRpmIdx - startIdx) * 0.75);
+    for (let i = tailStart; i <= maxRpmIdx; i++) {
+      const dt = basePts[maxRpmIdx].t - basePts[i].t;
+      const dRpmToEnd = basePts[maxRpmIdx].rpm - basePts[i].rpm;
+      if (dt >= 0.02 && dt <= 0.15 && dRpmToEnd >= 140 && (dRpmToEnd / dt) > spikeRate) {
+        endIdx = i;
+        break;
+      }
+    }
+  }
+
+  const cleanPoints = basePts.slice(startIdx, endIdx + 1).map(p => ({ ...p, v: rpmToV(p.rpm) }));
   if (cleanPoints.length < 5) {
     return { error: 'Not enough clean acceleration data in pull' };
   }
 
-  // 3. Robust Gaussian-weighted Local Linear Regression for dv/dt and smooth telemetry variables
-  const timeSmoothed = [];
-  for (let i = 0; i < cleanPoints.length; i++) {
-    const t0 = cleanPoints[i].t;
-    let sumW = 0, sumWt = 0, sumWv = 0, sumWtt = 0, sumWtv = 0, sumRpm = 0, sumTps = 0;
-    let sumBoost = 0, sumLambda = 0, sumTargetLambda = 0, sumIgnition = 0, sumVvt = 0, sumOil = 0, sumIat = 0;
-    let countBoost = 0, countLambda = 0, countTargetLambda = 0, countIgnition = 0, countVvt = 0, countOil = 0, countIat = 0;
+  const tFirst = cleanPoints[0].t;
+  const tLast = cleanPoints[cleanPoints.length - 1].t;
+  if (tLast - tFirst < 0.4) {
+    return { error: 'Pull duration too short for accurate calculation' };
+  }
 
+  const telemPoints = dedupT.filter(p => p.t >= tFirst && p.t <= tLast);
+
+  // 4. Sample-rate-adaptive Tricube LOESS Local Linear Regression
+  // Adapts bandwidth to logger update interval so 10-20 Hz PC logs and 250-500 Hz ECU logs produce consistent curves
+  const dts = [];
+  for (let i = 1; i < cleanPoints.length; i++) {
+    dts.push(cleanPoints[i].t - cleanPoints[i - 1].t);
+  }
+  dts.sort((a, b) => a - b);
+  const medianDt = dts[Math.floor(dts.length / 2)] || 0.01;
+
+  const baseWindow = 0.24 + smoothingLevel * 0.10;
+  const minSamplesWindow = medianDt * (5.5 + smoothingLevel * 1.1);
+  const halfWindow = Math.max(baseWindow, minSamplesWindow) / 2;
+  const telemHalfWindow = Math.max(medianDt * 2.5, Math.min(halfWindow, 0.12 + smoothingLevel * 0.025));
+
+  const nEval = Math.min(160, Math.max(50, cleanPoints.length));
+  const timeSmoothed = [];
+
+  for (let k = 0; k < nEval; k++) {
+    const t0 = tFirst + (k / (nEval - 1)) * (tLast - tFirst);
+
+    // Ensure at least 6 distinct RPM samples fall within bandwidth (prevents spikes across USB/serial packet gaps)
+    let h = halfWindow;
+    const dists = cleanPoints.map(p => Math.abs(p.t - t0)).sort((a, b) => a - b);
+    if (dists.length >= 6 && dists[5] * 1.08 > h) {
+      h = dists[5] * 1.08;
+    }
+
+    let sumW = 0, sumWt = 0, sumWv = 0, sumWtt = 0, sumWtv = 0;
     for (let j = 0; j < cleanPoints.length; j++) {
       const dt = cleanPoints[j].t - t0;
-      if (Math.abs(dt) > halfWindow) continue;
-
-      const w = Math.exp(-0.5 * Math.pow(dt / sigma, 2));
+      const u = Math.abs(dt) / h;
+      if (u >= 1) continue;
+      const w = Math.pow(1 - u * u * u, 3);
       sumW += w;
       sumWt += w * dt;
       sumWv += w * cleanPoints[j].v;
       sumWtt += w * dt * dt;
       sumWtv += w * dt * cleanPoints[j].v;
-      sumRpm += w * cleanPoints[j].rpm;
-      sumTps += w * (cleanPoints[j].tps || 0);
-
-      if (cleanPoints[j].boostPsi !== null && cleanPoints[j].boostPsi !== undefined) {
-        sumBoost += w * cleanPoints[j].boostPsi; countBoost += w;
-      }
-      if (cleanPoints[j].lambda !== null && cleanPoints[j].lambda !== undefined) {
-        sumLambda += w * cleanPoints[j].lambda; countLambda += w;
-      }
-      if (cleanPoints[j].targetLambda !== null && cleanPoints[j].targetLambda !== undefined) {
-        sumTargetLambda += w * cleanPoints[j].targetLambda; countTargetLambda += w;
-      }
-      if (cleanPoints[j].ignition !== null && cleanPoints[j].ignition !== undefined) {
-        sumIgnition += w * cleanPoints[j].ignition; countIgnition += w;
-      }
-      if (cleanPoints[j].vvt !== null && cleanPoints[j].vvt !== undefined) {
-        sumVvt += w * cleanPoints[j].vvt; countVvt += w;
-      }
-      if (cleanPoints[j].oilPressurePsi !== null && cleanPoints[j].oilPressurePsi !== undefined) {
-        sumOil += w * cleanPoints[j].oilPressurePsi; countOil += w;
-      }
-      if (cleanPoints[j].iatF !== null && cleanPoints[j].iatF !== undefined) {
-        sumIat += w * cleanPoints[j].iatF; countIat += w;
-      }
     }
 
     if (sumW === 0) continue;
 
-    const denom = (sumW * sumWtt - sumWt * sumWt);
-    const a = Math.abs(denom) > 1e-9 ? (sumW * sumWtv - sumWt * sumWv) / denom : 0;
-    const vSm = sumWv / sumW;
-    const rpmSm = sumRpm / sumW;
+    const denom = sumW * sumWtt - sumWt * sumWt;
+    const a = Math.abs(denom) > 1e-12 ? (sumW * sumWtv - sumWt * sumWv) / denom : 0;
+    const vSm = Math.abs(denom) > 1e-12 ? (sumWtt * sumWv - sumWt * sumWtv) / denom : (sumWv / sumW);
+    const rpmSm = (vSm / tireCircMeters) * totalRatio * 60;
+
+    // Smooth auxiliary telemetry channels over dedicated crisp bandwidth
+    let th = telemHalfWindow;
+    const tDists = telemPoints.map(p => Math.abs(p.t - t0)).sort((a, b) => a - b);
+    if (tDists.length >= 3 && tDists[2] * 1.1 > th) {
+      th = tDists[2] * 1.1;
+    }
+
+    let swTps = 0, cTps = 0, swBoost = 0, cBoost = 0, swLam = 0, cLam = 0, swTLam = 0, cTLam = 0;
+    let swIgn = 0, cIgn = 0, swVvt = 0, cVvt = 0, swOil = 0, cOil = 0, swIat = 0, cIat = 0;
+
+    for (let j = 0; j < telemPoints.length; j++) {
+      const p = telemPoints[j];
+      const u = Math.abs(p.t - t0) / th;
+      if (u >= 1) continue;
+      const w = Math.pow(1 - u * u * u, 3);
+      if (p.tps !== null && p.tps !== undefined) { swTps += w * p.tps; cTps += w; }
+      if (p.boostPsi !== null && p.boostPsi !== undefined) { swBoost += w * p.boostPsi; cBoost += w; }
+      if (p.lambda !== null && p.lambda !== undefined) { swLam += w * p.lambda; cLam += w; }
+      if (p.targetLambda !== null && p.targetLambda !== undefined) { swTLam += w * p.targetLambda; cTLam += w; }
+      if (p.ignition !== null && p.ignition !== undefined) { swIgn += w * p.ignition; cIgn += w; }
+      if (p.vvt !== null && p.vvt !== undefined) { swVvt += w * p.vvt; cVvt += w; }
+      if (p.oilPressurePsi !== null && p.oilPressurePsi !== undefined) { swOil += w * p.oilPressurePsi; cOil += w; }
+      if (p.iatF !== null && p.iatF !== undefined) { swIat += w * p.iatF; cIat += w; }
+    }
 
     timeSmoothed.push({
       t: t0,
       rpm: rpmSm,
       v: vSm,
-      a: a,
-      tps: sumTps / sumW,
-      boostPsi: countBoost > 0 ? sumBoost / countBoost : null,
-      lambda: countLambda > 0 ? sumLambda / countLambda : null,
-      targetLambda: countTargetLambda > 0 ? sumTargetLambda / countTargetLambda : null,
-      ignition: countIgnition > 0 ? sumIgnition / countIgnition : null,
-      vvt: countVvt > 0 ? sumVvt / countVvt : null,
-      oilPressurePsi: countOil > 0 ? sumOil / countOil : null,
-      iatF: countIat > 0 ? sumIat / countIat : null
+      a,
+      tps: cTps > 0 ? swTps / cTps : 100,
+      boostPsi: cBoost > 0 ? swBoost / cBoost : null,
+      lambda: cLam > 0 ? swLam / cLam : null,
+      targetLambda: cTLam > 0 ? swTLam / cTLam : null,
+      ignition: cIgn > 0 ? swIgn / cIgn : null,
+      vvt: cVvt > 0 ? swVvt / cVvt : null,
+      oilPressurePsi: cOil > 0 ? swOil / cOil : null,
+      iatF: cIat > 0 ? swIat / cIat : null
     });
   }
 
@@ -196,12 +278,23 @@ function calculateDyno(pullData, carProfile) {
     return { error: 'Failed to smooth telemetry points' };
   }
 
-  // 4. Uniform Monotonic RPM Grid Normalization
-  // Evaluated at clean 25 RPM increments so the curve is strictly monotonic and free of zig-zags
-  const minRpmInPull = timeSmoothed[0].rpm;
-  const maxRpmInPull = timeSmoothed[timeSmoothed.length - 1].rpm;
-  const gridStartRpm = Math.ceil((minRpmInPull + 30) / 25) * 25;
-  const gridEndRpm = Math.floor((maxRpmInPull - 30) / 25) * 25;
+  // Enforce monotonic RPM sequence for clean 25-RPM grid interpolation
+  const monoSmoothed = [timeSmoothed[0]];
+  for (let i = 1; i < timeSmoothed.length; i++) {
+    if (timeSmoothed[i].rpm > monoSmoothed[monoSmoothed.length - 1].rpm) {
+      monoSmoothed.push(timeSmoothed[i]);
+    }
+  }
+  if (monoSmoothed.length < 3) {
+    return { error: 'Failed to construct monotonic RPM curve' };
+  }
+
+  // 5. Uniform Monotonic 25-RPM Grid Normalization
+  const minRpmInPull = monoSmoothed[0].rpm;
+  const maxRpmInPull = monoSmoothed[monoSmoothed.length - 1].rpm;
+  const margin = (maxRpmInPull - minRpmInPull) > 400 ? 50 : 25;
+  const gridStartRpm = Math.ceil((minRpmInPull + margin) / 25) * 25;
+  const gridEndRpm = Math.floor((maxRpmInPull - margin) / 25) * 25;
 
   const curvePoints = [];
   let peakHp = 0;
@@ -214,11 +307,11 @@ function calculateDyno(pullData, carProfile) {
 
   for (let r = gridStartRpm; r <= gridEndRpm; r += 25) {
     let idx = 0;
-    while (idx < timeSmoothed.length - 1 && timeSmoothed[idx + 1].rpm < r) {
+    while (idx < monoSmoothed.length - 1 && monoSmoothed[idx + 1].rpm < r) {
       idx++;
     }
-    const pA = timeSmoothed[idx];
-    const pB = timeSmoothed[Math.min(idx + 1, timeSmoothed.length - 1)];
+    const pA = monoSmoothed[idx];
+    const pB = monoSmoothed[Math.min(idx + 1, monoSmoothed.length - 1)];
 
     let frac = 0;
     if (pB.rpm > pA.rpm) {
@@ -242,13 +335,12 @@ function calculateDyno(pullData, carProfile) {
     const curIat = interp('iatF');
     const curT = interp('t');
 
-    // Force calculations (Newtons)
-    const F_accel = massKg * ROTATIONAL_INERTIA_FACTOR * Math.max(0, curA);
+    // Force calculations (Newtons) aligned with Virtual Dyno baseline physics
+    const F_accel = massKg * Math.max(0, curA);
     const F_aero = 0.5 * RHO_AIR * Cd * frontalAreaM2 * Math.pow(curV, 2);
-    const F_roll = C_RR * massKg * GRAVITY;
-    const F_total = F_accel + F_aero + F_roll;
+    const F_total = F_accel + F_aero;
 
-    // Power in Watts
+    // Power in Watts -> WHP scaled by selected dyno factor (Dynojet 1.09x / Mustang 0.95x / Virtual Dyno 1.00x)
     const powerWatts = F_total * curV;
     let whp = (powerWatts / WATTS_PER_HP) * dynoFactor;
     whp = Math.max(0, whp);
@@ -266,7 +358,6 @@ function calculateDyno(pullData, carProfile) {
       lambdaCount++;
     }
 
-    // Peak tracking (within valid engine RPM band)
     if (r >= 2200 && r <= 7800) {
       if (whp > peakHp) {
         peakHp = whp;

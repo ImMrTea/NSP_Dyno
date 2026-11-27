@@ -59,11 +59,12 @@ function parseLog(fileContent, filename = '') {
 
   const mapping = identifyChannels(channels, units);
 
-  // Pre-scan pressure channels across the whole log to detect units and invalid double-subtracted boost columns
+  // Pre-scan pressure and speed channels across the whole log to detect units consistently
   let minMap = Infinity;
   let maxMap = -Infinity;
   let minBoost = Infinity;
   let maxBoost = -Infinity;
+  let maxSpeed = -Infinity;
   for (let i = 0; i < rawRows.length; i++) {
     const r = rawRows[i];
     if (mapping.map !== undefined) {
@@ -80,6 +81,12 @@ function parseLog(fileContent, filename = '') {
         if (bv > maxBoost) maxBoost = bv;
       }
     }
+    if (mapping.speed !== undefined) {
+      const sv = r[mapping.speed];
+      if (sv !== undefined && !isNaN(sv) && sv > maxSpeed) {
+        maxSpeed = sv;
+      }
+    }
   }
 
   const hasMapData = minMap !== Infinity;
@@ -89,6 +96,9 @@ function parseLog(fileContent, filename = '') {
   const mapUnit = mapping.mapUnit ? mapping.mapUnit.toLowerCase() : '';
   const mapIsKpa = hasMapData && (mapUnit === 'kpa' || (mapUnit !== 'psi' && maxMap > 60));
   const mapIsGaugeKpa = hasMapData && format !== 'haltech_nsp_raw' && (minMap < 0 || (format === 'haltech_flat_csv' && minMap < 20));
+  const spdUnit = mapping.speedUnit ? mapping.speedUnit.toLowerCase() : '';
+  const speedIsKph = spdUnit.includes('km') || spdUnit.includes('kph') ||
+    (!spdUnit.includes('mph') && (format === 'haltech_nsp_raw' || maxSpeed > 135));
 
   let maxTpsSeen = 0;
   const normalizedRows = [];
@@ -180,18 +190,10 @@ function parseLog(fileContent, filename = '') {
       }
     }
 
-    // Speed in MPH
+    // Speed in MPH (determined log-wide to avoid mid-pull unit flips)
     let speedMph = null;
     if (speed !== undefined && !isNaN(speed)) {
-      const spdUnit = mapping.speedUnit ? mapping.speedUnit.toLowerCase() : '';
-      if (spdUnit.includes('km') || spdUnit.includes('kph')) {
-        speedMph = speed * 0.621371;
-      } else if (spdUnit.includes('mph')) {
-        speedMph = speed;
-      } else {
-        // Default telemetry fallback: if top speeds in logs exceed typical mph in 3rd/4th gear
-        speedMph = speed > 115 ? speed * 0.621371 : speed;
-      }
+      speedMph = speedIsKph ? speed * 0.621371 : speed;
       speedMph = Math.round(speedMph * 10) / 10;
     }
 
@@ -269,7 +271,7 @@ function parseHaltechRaw(lines) {
                      parseFloat(timeMatch[3]);
     if (t0 === null) t0 = totalSec;
 
-    const rowObj = { 'Time': Math.round((totalSec - t0) * 1000) / 1000 };
+    const rowObj = { 'Time': Math.round((totalSec - t0) * 10000) / 10000 };
 
     for (let c = 0; c < channels.length; c++) {
       const ch = channels[c];
@@ -319,7 +321,7 @@ function parseStandardRows(dataLines, channels) {
         if (m) {
           const sec = parseInt(m[1], 10) * 3600 + parseInt(m[2], 10) * 60 + parseFloat(m[3]);
           if (t0 === null) t0 = sec;
-          rowObj[ch] = Math.round((sec - t0) * 1000) / 1000;
+          rowObj[ch] = Math.round((sec - t0) * 10000) / 10000;
         }
       } else {
         const num = parseFloat(valStr);
